@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>图像张量速查</title>
+  <link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+  <main>
+    <header>
+      <nav aria-label="课程导航">
+        <a href="../lessons/0001-image-tensor-slicing.html">第 1 课</a>
+        <a href="../学习计划.md">四周学习计划</a>
+      </nav>
+      <h1>图像张量速查</h1>
+    </header>
+    <section aria-labelledby="dimensions">
+      <h2 id="dimensions">常用维度</h2>
+      <dl>
+        <dt><code>[C, H, W]</code></dt><dd>一张图。<code>C</code> 是通道数，<code>H</code> 是行数，<code>W</code> 是列数。</dd>
+        <dt><code>[H, W, C]</code></dt><dd>一张通道在末尾的图。用 <code>image.permute(2, 0, 1)</code> 改为 <code>[C, H, W]</code>。</dd>
+        <dt><code>[B, C, H, W]</code></dt><dd>一批图。<code>B</code> 是批次中的图像数。</dd>
+        <dt><code>image.unsqueeze(0)</code></dt><dd>在开头加入长度为 1 的批次轴，得到 <code>[1, C, H, W]</code>。</dd>
+        <dt><code>image[:, y0:y1, x0:x1]</code></dt><dd>取局部区域并保留所有通道。末尾索引 <code>y1</code>、<code>x1</code> 不包含在区域内。</dd>
+        <dt><code>image[0]</code> 与 <code>image[0:1]</code></dt><dd>两者都取第一个通道。整数索引去掉通道轴，切片保留通道轴。</dd>
+        <dt><code>batch[0]</code></dt><dd>取批次中的第一张图，结果形状是 <code>[C, H, W]</code>。</dd>
+      </dl>
+    </section>
+    <section aria-labelledby="sanity">
+      <h2 id="sanity">切片后如何自检</h2>
+      <ol>
+        <li>从 <code>image.shape</code> 确认通道、行和列的顺序。</li>
+        <li>用简单小图核对输出形状，以及左上角、右下角的像素是否正确。</li>
+      </ol>
+    </section>
+    <footer>
+      <p>延伸阅读 · <a href="https://docs.pytorch.org/tutorials/beginner/basics/tensorqs_tutorial.html">PyTorch 官方张量教程</a> · <a href="https://zh.d2l.ai/chapter_preliminaries/ndarray.html">《动手学深度学习》数据操作</a></p>
+    </footer>
+  </main>
+</body>
+</html>
