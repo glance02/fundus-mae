@@ -41,22 +41,37 @@ def structure_scores(images, patch_size):
     return scores / scores.amax(dim=1, keepdim=True).clamp_min(1e-6)
 
 
-def sample_mask(images, patch_size, ratio, strength=0.0, generator=None):
-    """采样遮挡位置，依次返回可见块索引和布尔掩码，其中 True 表示被遮挡。"""
-    count = (images.shape[-2] // patch_size) * (images.shape[-1] // patch_size)
+def fov_coverage(fov, patch_size):
+    """按分块顺序返回每块落在估计眼底视野内的像素比例。"""
+    return F.avg_pool2d(fov.float(), patch_size).flatten(1)
+
+
+def rank_mask(uniform, ratio, scores=None, strength=0.0, eligible=None):
+    """按给定随机数和分数排序，依次返回可见块索引及遮挡位置为真的掩码。"""
+    count = uniform.shape[1]
     visible_count = int(count * (1 - ratio))
     if not 0 < visible_count < count:
         raise ValueError('Mask ratio must leave at least one visible and one masked patch')
-    uniform = torch.rand((images.shape[0], count), device=images.device, generator=generator)
-    # 用 Gumbel 噪声实现加权无放回采样，权重为 exp(strength × 分数)，强度为零时均匀采样。
+    # 正强度让高分块更容易被遮挡，负强度让高分块更容易被编码器看到。
     priority = -(-uniform.clamp_min(1e-7).log()).log()
     if strength:
-        priority = priority + strength * structure_scores(images, patch_size)
-    # 升序排列后保留低分块。引导强度为正时，结构分数越高的块越容易被遮挡。
+        priority = priority + strength * scores
     order = priority.argsort(dim=1)
+    if eligible is not None:
+        # 稳定排序将有效块整体前移，保留各组内部随机顺序。有效块不足时自动从其余块补齐。
+        outside = (~eligible).gather(1, order)
+        order = order.gather(1, outside.long().argsort(dim=1, stable=True))
     visible = order[:, :visible_count]
     mask = torch.ones_like(order, dtype=torch.bool).scatter_(1, visible, False)
     return visible, mask
+
+
+def sample_mask(images, patch_size, ratio, strength=0.0, generator=None, eligible=None):
+    """根据可选的有效块限制和结构引导强度采样，依次返回可见索引和遮挡掩码。"""
+    count = (images.shape[-2] // patch_size) * (images.shape[-1] // patch_size)
+    uniform = torch.rand((images.shape[0], count), device=images.device, generator=generator)
+    scores = structure_scores(images, patch_size) if strength else None
+    return rank_mask(uniform, ratio, scores, strength, eligible)
 
 
 def transformer(dim, depth, heads):
@@ -109,9 +124,9 @@ class MaskedAutoencoder(nn.Module):
         self.decoder = transformer(decoder_dim, decoder_depth, 4)
         self.pixels = nn.Linear(decoder_dim, 3 * self.patch_size ** 2)
 
-    def forward(self, images, mask_ratio, strength=0.0, generator=None):
+    def forward(self, images, mask_ratio, strength=0.0, generator=None, eligible=None):
         """依次返回所有图像块的像素预测和标记遮挡位置的布尔掩码。"""
-        visible, mask = sample_mask(images, self.patch_size, mask_ratio, strength, generator)
+        visible, mask = sample_mask(images, self.patch_size, mask_ratio, strength, generator, eligible)
         encoded = self.project(self.encoder(images, visible))
         indices = visible.unsqueeze(-1).expand_as(encoded)
         # 先用掩码向量占满网格，再把可见块特征写回原位置，恢复解码所需的空间顺序。

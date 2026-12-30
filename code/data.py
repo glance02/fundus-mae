@@ -78,11 +78,26 @@ def image_tensor(image):
     return torch.from_numpy(np.array(image, dtype=np.float32)).permute(2, 0, 1) / 255
 
 
+def field_of_view(image):
+    """估计眼底视野，返回与输入彩照等宽高的单通道布尔张量。"""
+    from scipy import ndimage
+
+    # 与结构评分共用近黑阈值。保留最大的八连通区域，减少边角文字和孤立亮点的干扰。
+    foreground = image.amax(dim=0).numpy() >= 0.06
+    labels, count = ndimage.label(foreground, structure=np.ones((3, 3)))
+    if not count:
+        return torch.from_numpy(foreground).unsqueeze(0)
+    largest = np.bincount(labels.ravel())[1:].argmax() + 1
+    # 填补被眼底区域包围的暗孔，避免把局部暗斑当作视野外背景。
+    return torch.from_numpy(ndimage.binary_fill_holes(labels == largest)).unsqueeze(0)
+
+
 class FundusImages(Dataset):
     """为 MAE 预训练按需读取眼底彩照。"""
-    def __init__(self, paths, size):
-        """记录图像路径列表和目标边长。"""
+    def __init__(self, paths, size, with_fov=False):
+        """记录彩照路径、目标边长和是否同时生成视野标注。"""
         self.paths = paths
+        self.with_fov = with_fov
         self.size = size
 
     def __len__(self):
@@ -90,11 +105,12 @@ class FundusImages(Dataset):
         return len(self.paths)
 
     def __getitem__(self, index):
-        """校正拍摄方向，返回等比缩放并填充为正方形的彩照张量。"""
+        """返回等比缩放补边后的彩照，启用视野估计时依次返回彩照和视野掩码。"""
         with Image.open(self.paths[index]) as raw:
             image = ImageOps.exif_transpose(raw).convert('RGB')
         image = ImageOps.pad(image, (self.size, self.size), Image.Resampling.BILINEAR)
-        return image_tensor(image)
+        tensor = image_tensor(image)
+        return (tensor, field_of_view(tensor)) if self.with_fov else tensor
 
 
 class VesselImages(Dataset):
