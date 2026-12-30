@@ -15,25 +15,32 @@ from models import Encoder, MaskedAutoencoder, VesselSegmenter, patchify, recons
 
 
 def write_json(path, value):
+    """将实验配置或结果以 UTF-8 编码写入 JSON 文件。"""
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False, default=str) + '\n', encoding='utf-8')
 
 
 def record_epoch(output, row):
+    """打印本轮指标，并追加到实验目录的逐轮日志。"""
     print(json.dumps(row, allow_nan=False), flush=True)
     with (output / 'history.jsonl').open('a', encoding='utf-8') as log:
         log.write(json.dumps(row, allow_nan=False) + '\n')
 
 
 def checkpoint(output, state):
+    """将当前最佳模型的状态保存到实验目录。"""
+    # 先完整写入临时文件再替换，避免保存中断时损坏已有的最佳模型。
     temporary = output / 'best.tmp'
     torch.save(state, temporary)
     temporary.replace(output / 'best.pt')
 
 
 def manifest(output, root, **splits):
+    """保存各数据子集的相对路径清单，便于复现实验划分。"""
     def relative(path):
+        """返回相对于数据集根目录的路径字符串，统一使用正斜杠。"""
         return path.relative_to(root).as_posix()
 
+    # 预训练每条记录只有彩照路径，分割任务还需保留对应的标注路径。
     write_json(output / 'splits.json', {
         name: [[relative(p) for p in row] if isinstance(row, tuple) else relative(row) for row in rows]
         for name, rows in splits.items()
@@ -41,17 +48,21 @@ def manifest(output, root, **splits):
 
 
 def loader(dataset, args, device, shuffle=False):
+    """按运行参数构建并返回使用指定随机种子的数据加载器。"""
     return DataLoader(dataset, batch_size=args.batch_size, shuffle=shuffle, num_workers=args.workers,
                       pin_memory=device.type == 'cuda', generator=torch.Generator().manual_seed(args.seed))
 
 
 def save_panel(path, *images):
+    """将输入张量按顺序横向拼接，保存为一张对比图。"""
     rgb = [img.detach().clamp(0, 1).mul(255).byte().cpu().numpy().transpose(1, 2, 0) for img in images]
+    # 把单通道标注和概率图扩展为三通道，便于和彩照并排显示。
     rgb = [np.repeat(img, 3, axis=2) if img.shape[2] == 1 else img for img in rgb]
     Image.fromarray(np.concatenate(rgb, axis=1)).save(path)
 
 
 def encoder_config(args, image_size):
+    """检查分块和多头注意力的维度约束，返回编码器配置字典。"""
     if image_size % args.patch_size or args.dim % args.heads:
         raise ValueError('Image size must be divisible by patch size, and dim by heads')
     return dict(image_size=image_size, patch_size=args.patch_size, dim=args.dim,
@@ -59,6 +70,7 @@ def encoder_config(args, image_size):
 
 
 def pretrain(args, device):
+    """训练掩码自编码器，保存验证重建损失最低的模型及重建示例。"""
     config = encoder_config(args, args.size)
     train, validation = pretrain_split(args.data, args.val_fraction, args.split_seed, args.limit)
     manifest(args.output, args.data, train=train, validation=validation)
@@ -77,11 +89,13 @@ def pretrain(args, device):
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
+            # 按实际批量加权，避免最后一个较小的批次在整轮平均损失中占比过大。
             total += loss.item() * len(images)
         validation_loss, panels = validate_mae(model, validation_batches, args, device)
         record_epoch(args.output, dict(epoch=epoch, train_loss=total / len(train), val_loss=validation_loss))
         if validation_loss < best:
             best = validation_loss
+            # 单独保留编码器权重和结构参数，方便下游分割任务加载。
             checkpoint(args.output, dict(kind='mae', epoch=epoch, encoder_config=config,
                                          encoder=model.encoder.state_dict(), model=model.state_dict()))
             save_panel(args.output / 'reconstruction.png', *panels)
@@ -89,48 +103,56 @@ def pretrain(args, device):
 
 @torch.inference_mode()
 def validate_mae(model, batches, args, device):
+    """返回平均验证损失和首张样本的对比图张量，依次为原图、遮挡图和重建图。"""
     model.eval()
     generator = torch.Generator(device=device).manual_seed(args.split_seed)
     total = 0.0
     panels = None
     for images in batches:
         images = images.to(device)
-        # Both variants reconstruct the same fixed random masks on validation images.
+        # 两种方法验证时都关闭结构引导，每轮重置随机种子，使相同验证图像使用相同的随机掩码。
         prediction, mask = model(images, args.mask_ratio, generator=generator)
         total += reconstruction_loss(prediction, images, mask, args.patch_size).item() * len(images)
         if panels is None:
             original = patchify(images[:1], args.patch_size)
             masked = mask[:1].unsqueeze(-1)
             masked_image = unpatchify(original.masked_fill(masked, 0), args.patch_size, args.size, args.size)
+            # 可见区域保留原始像素，只在遮挡位置填入模型预测。
             merged = unpatchify(torch.where(masked, prediction[:1], original), args.patch_size, args.size, args.size)
             panels = images[0].cpu(), masked_image[0].cpu(), merged[0].cpu()
     return total / len(batches.dataset), panels
 
 
 class VesselMetrics:
-    """Global Dice at 0.5 and streaming pixel ROC-AUC with 4096 score bins."""
+    """用 4096 个概率区间累计像素计数，无需保存全部预测即可计算 Dice 和近似 ROC-AUC。"""
 
     bins = 4096
 
     def __init__(self):
+        """分别为血管和背景像素初始化概率直方图。"""
         self.positive = np.zeros(self.bins, dtype=np.int64)
         self.negative = np.zeros(self.bins, dtype=np.int64)
 
     def update(self, probability, targets):
+        """按真实类别累计本批像素的预测概率分布。"""
         scores = (probability.detach().cpu().numpy().ravel() * self.bins).astype(np.int64)
+        # 概率恰为 1 时会得到越界索引，将其归入最后一个区间。
         scores = np.minimum(scores, self.bins - 1)
         labels = targets.cpu().numpy().ravel().astype(bool)
         self.positive += np.bincount(scores[labels], minlength=self.bins)
         self.negative += np.bincount(scores[~labels], minlength=self.bins)
 
     def compute(self):
+        """返回包含全局 Dice 和近似 ROC-AUC 的字典，无法定义的指标记为 None。"""
         positives, negatives = self.positive.sum(), self.negative.sum()
+        # 以 0.5 为阈值，将直方图后半段的像素判为血管。
         true_positive = self.positive[self.bins // 2:].sum()
         predicted_positive = true_positive + self.negative[self.bins // 2:].sum()
         denominator = positives + predicted_positive
         dice = float(2 * true_positive / denominator) if denominator else None
         if not positives or not negatives:
             return dict(dice=dice, roc_auc_binned=None)
+        # 对每个血管像素，统计预测分数更低的背景像素数，同一区间的并列样本各计半分。
         below = np.cumsum(self.negative) - self.negative
         auc = np.dot(self.positive / positives, (below + self.negative / 2) / negatives)
         return dict(dice=dice, roc_auc_binned=float(auc))
@@ -138,6 +160,7 @@ class VesselMetrics:
 
 @torch.inference_mode()
 def evaluate_vessels(model, batches, device):
+    """返回分割指标字典和首张样本的对比图张量，依次为原图、标注、概率图和二值预测。"""
     model.eval()
     metrics = VesselMetrics()
     panels = None
@@ -153,9 +176,11 @@ def evaluate_vessels(model, batches, device):
 
 
 def segment(args, device):
+    """训练血管分割模型，保存验证集 Dice 最高的模型及预测示例。"""
     pretrained = torch.load(args.encoder, map_location='cpu', weights_only=True) if args.encoder else None
     if pretrained is not None and pretrained.get('kind') != 'mae':
         raise ValueError('--encoder requires a pretraining checkpoint')
+    # 迁移时沿用预训练编码器的网格和层配置，保证权重形状匹配。
     config = pretrained['encoder_config'] if pretrained else encoder_config(args, args.encoder_size)
     if args.size % config['patch_size']:
         raise ValueError('Segmentation image size must be divisible by the encoder patch size')
@@ -164,11 +189,13 @@ def segment(args, device):
         encoder.load_state_dict(pretrained['encoder'])
     model = VesselSegmenter(encoder).to(device)
     train, validation = fives_split(args.data, args.val_fraction, args.split_seed)
+    # 先分层划分再分别截取，便于小规模试跑时沿用完整实验的划分。
     train, validation = train[:args.limit], validation[:args.limit]
     manifest(args.output, args.data, train=train, validation=validation)
     batches = loader(VesselImages(train, args.size, augment=True), args, device, shuffle=True)
     validation_batches = loader(VesselImages(validation, args.size), args, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05)
+    # 仅根据验证集 Dice 选择模型，官方测试集留给最终评估。
     best = float('-inf')
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -179,6 +206,7 @@ def segment(args, device):
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
+            # 按实际批量加权，避免最后一个较小的批次在整轮平均损失中占比过大。
             total += loss.item() * len(images)
         scores, panels = evaluate_vessels(model, validation_batches, device)
         record_epoch(args.output, dict(epoch=epoch, train_loss=total / len(train), validation=scores))
@@ -192,6 +220,7 @@ def segment(args, device):
 
 
 def test(args, device):
+    """在 FIVES 官方测试集上评估指定的分割模型，保存指标和预测示例。"""
     state = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
     if state.get('kind') != 'vessels':
         raise ValueError('--checkpoint requires a segmentation checkpoint')
@@ -199,6 +228,7 @@ def test(args, device):
     model.load_state_dict(state['model'])
     pairs = fives_pairs(args.data, 'test')[:args.limit]
     manifest(args.output, args.data, test=pairs)
+    # 沿用分割训练时的输入尺寸，使测试预处理与验证阶段一致。
     batches = loader(VesselImages(pairs, state['size']), args, device)
     scores, panels = evaluate_vessels(model, batches, device)
     result = dict(images=len(pairs), image_size=state['size'], **scores)
@@ -208,6 +238,7 @@ def test(args, device):
 
 
 def positive(value):
+    """将命令行参数转换为正整数并返回，非法输入会触发参数错误。"""
     number = int(value)
     if number < 1:
         raise argparse.ArgumentTypeError('expected a positive integer')
@@ -215,6 +246,7 @@ def positive(value):
 
 
 def ratio(value):
+    """将命令行参数转换为浮点数并返回，要求取值严格介于 0 和 1 之间。"""
     number = float(value)
     if not 0 < number < 1:
         raise argparse.ArgumentTypeError('expected a ratio strictly between 0 and 1')
@@ -222,8 +254,10 @@ def ratio(value):
 
 
 def parse_args():
+    """解析预训练、分割训练或测试子命令，返回通过校验的参数对象。"""
     parser = argparse.ArgumentParser(description=__doc__)
     tasks = parser.add_subparsers(dest='task', required=True)
+    # 三个子命令复用数据和设备参数，两个训练任务再共享优化和编码器参数。
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('--data', type=Path, required=True)
     common.add_argument('--output', type=Path, required=True, help='New run directory')
@@ -265,6 +299,7 @@ def parse_args():
 
 
 def main():
+    """设置设备和随机种子，记录运行配置并执行选定的实验任务。"""
     args = parse_args()
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu') if args.device == 'auto' else torch.device(args.device)
     if device.type == 'cuda' and not torch.cuda.is_available():
@@ -274,6 +309,7 @@ def main():
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
+    # 要求使用新目录，避免覆盖已有实验的权重或混写训练日志。
     args.output.mkdir(parents=True, exist_ok=False)
     write_json(args.output / 'config.json', dict(vars(args), resolved_device=str(device)))
     {'pretrain': pretrain, 'segment': segment, 'test': test}[args.task](args, device)

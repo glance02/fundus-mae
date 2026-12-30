@@ -17,3 +17,41 @@
 2. 实现至少一种改进掩码策略，在相同数据划分和训练设置下与基线比较。
 3. 将预训练编码器迁移到至少一个分割或分类任务，记录对比、消融和可视化结果。当前方案是用 EyePACS 彩照做预训练，在 FIVES 上做血管分割。
 4. 记录正式实验的数据划分、训练配置、随机种子和评价指标。测试集用于最终评估，验证集用于调参。
+
+## 代码撰写
+
+- 编写或修改 Python 函数时，必须在函数体开头用简短的中文文档字符串（docstring）说明函数的用途。有返回值时，简要说明返回内容和多个返回值的顺序。
+- 编写或修改代码时，必须在关键逻辑和不易理解的细节处添加中文注释，重点解释设计意图、处理依据或边界情况，避免逐行复述代码。
+
+### 中文注释示例
+
+以下函数摘自 [code/data.py](code/data.py)。
+
+```python
+def image_files(root):
+    """递归收集目录下支持的图像文件，返回按路径排序的列表。"""
+    return sorted(p for p in root.rglob('*') if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+
+
+def pretrain_split(root, fraction, seed, limit=None):
+    """按患者分组划分预训练数据，依次返回训练集和验证集的图像路径列表。"""
+    groups = defaultdict(list)
+    for path in image_files(root):
+        stem = path.stem.lower()
+        # 去掉 EyePACS 文件名中的 _left 或 _right 后缀，避免同一患者的双眼图像分属训练集和验证集。
+        # 缺少左右眼标记时，用文件路径作为分组键，每张图像单独成组。
+        patient = stem.rsplit('_', 1)[0] if stem.endswith(('_left', '_right')) else str(path)
+        groups[patient].append(path)
+
+    # 先排序再用指定种子打乱，确保划分可复现。limit 限制的是组数，保留每组的全部图像。
+    patients = sorted(groups)
+    random.Random(seed).shuffle(patients)
+    if limit is not None:
+        patients = patients[:limit]
+    if len(patients) < 2:
+        raise ValueError(f'Need at least two image groups under {root}')
+    # 按组数计算验证集大小，保证训练集和验证集各至少有一组。
+    count = min(len(patients) - 1, max(1, round(len(patients) * fraction)))
+    return ([p for key in patients[count:] for p in groups[key]],
+            [p for key in patients[:count] for p in groups[key]])
+```

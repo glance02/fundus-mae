@@ -1,4 +1,4 @@
-"""Fundus image loading and reproducible train/validation splits."""
+"""加载眼底彩照和血管标注，并按指定种子划分训练集与验证集。"""
 
 import random
 from collections import defaultdict
@@ -14,67 +14,83 @@ IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff'}
 
 
 def image_files(root):
+    """递归收集目录下支持的图像文件，返回按路径排序的列表。"""
     return sorted(p for p in root.rglob('*') if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
 
 
 def pretrain_split(root, fraction, seed, limit=None):
+    """按患者分组划分预训练数据，依次返回训练集和验证集的图像路径列表。"""
     groups = defaultdict(list)
     for path in image_files(root):
         stem = path.stem.lower()
-        # The original EyePACS filenames use <patient>_left and <patient>_right.
+        # 去掉 EyePACS 文件名中的 _left 或 _right 后缀，避免同一患者的双眼图像分属训练集和验证集。
+        # 缺少左右眼标记时，用文件路径作为分组键，每张图像单独成组。
         patient = stem.rsplit('_', 1)[0] if stem.endswith(('_left', '_right')) else str(path)
         groups[patient].append(path)
+
+    # 先排序再用指定种子打乱，确保划分可复现。limit 限制的是组数，保留每组的全部图像。
     patients = sorted(groups)
     random.Random(seed).shuffle(patients)
     if limit is not None:
         patients = patients[:limit]
     if len(patients) < 2:
         raise ValueError(f'Need at least two image groups under {root}')
+    # 按组数计算验证集大小，保证训练集和验证集各至少有一组。
     count = min(len(patients) - 1, max(1, round(len(patients) * fraction)))
     return ([p for key in patients[count:] for p in groups[key]],
             [p for key in patients[:count] for p in groups[key]])
 
 
 def fives_pairs(root, split):
+    """按文件名配对 FIVES 彩照与血管标注，返回按文件名排序的路径对列表。"""
     originals = {p.name: p for p in image_files(root / split / 'Original')}
     masks = {p.name: p for p in image_files(root / split / 'Ground truth')}
+    # 检查两侧文件名集合，避免漏标或多余标注导致配对错误。
     if not originals or originals.keys() != masks.keys():
         raise ValueError(f'Expected matching Original and Ground truth filenames under {root / split}')
     return [(originals[name], masks[name]) for name in sorted(originals)]
 
 
 def fives_split(root, fraction, seed):
+    """按诊断类别分层划分 FIVES 官方训练集，依次返回训练和验证用的路径对列表。"""
     groups = defaultdict(list)
     for pair in fives_pairs(root, 'train'):
-        # FIVES filenames end in the diagnosis category, e.g. 100_D.png.
+        # 取文件名末尾的诊断类别分组，例如 100_D.png 属于 D 类。
         groups[pair[0].stem.rsplit('_', 1)[-1]].append(pair)
     rng = random.Random(seed)
     train, validation = [], []
     for pairs in groups.values():
         rng.shuffle(pairs)
+        # 每类至少保留一张训练图，只有一张图的类别全部留给训练集。
         count = min(len(pairs) - 1, max(1, round(len(pairs) * fraction)))
         validation.extend(pairs[:count])
         train.extend(pairs[count:])
     if not train or not validation:
         raise ValueError('FIVES needs both training and validation images')
+    # 合并各类别后再打乱，避免按数量截取样本时只取到排在前面的类别。
     rng.shuffle(train)
     rng.shuffle(validation)
     return train, validation
 
 
 def image_tensor(image):
+    """将 RGB 彩照转换为取值在 [0, 1] 的浮点张量，维度依次为通道、高、宽。"""
     return torch.from_numpy(np.array(image, dtype=np.float32)).permute(2, 0, 1) / 255
 
 
 class FundusImages(Dataset):
+    """为 MAE 预训练按需读取眼底彩照。"""
     def __init__(self, paths, size):
+        """记录图像路径列表和目标边长。"""
         self.paths = paths
         self.size = size
 
     def __len__(self):
+        """返回彩照数量。"""
         return len(self.paths)
 
     def __getitem__(self, index):
+        """校正拍摄方向，返回等比缩放并填充为正方形的彩照张量。"""
         with Image.open(self.paths[index]) as raw:
             image = ImageOps.exif_transpose(raw).convert('RGB')
         image = ImageOps.pad(image, (self.size, self.size), Image.Resampling.BILINEAR)
@@ -82,15 +98,19 @@ class FundusImages(Dataset):
 
 
 class VesselImages(Dataset):
+    """为血管分割提供空间对齐的眼底彩照和二值标注。"""
     def __init__(self, pairs, size, augment=False):
+        """记录图像与标注路径对、目标边长及是否启用随机增强。"""
         self.pairs = pairs
         self.size = size
         self.augment = augment
 
     def __len__(self):
+        """返回图像与标注的配对数量。"""
         return len(self.pairs)
 
     def __getitem__(self, index):
+        """依次返回彩照张量和单通道血管标注张量。"""
         image_path, mask_path = self.pairs[index]
         with Image.open(image_path) as raw:
             image = raw.convert('RGB')
@@ -100,7 +120,9 @@ class VesselImages(Dataset):
             raise ValueError(f'Image and mask sizes differ: {image_path} and {mask_path}')
         size = (self.size, self.size)
         image = image.resize(size, Image.Resampling.BILINEAR)
+        # 标注用最近邻插值，避免边缘产生中间灰度值，在二值化时扩大血管区域。
         mask = mask.resize(size, Image.Resampling.NEAREST)
+        # 彩照和标注共用一次随机判断，保证翻转后像素仍然对齐。
         if self.augment and torch.rand(()).item() < 0.5:
             image, mask = ImageOps.mirror(image), ImageOps.mirror(mask)
         target = torch.from_numpy((np.asarray(mask) > 0).astype(np.float32)).unsqueeze(0)
