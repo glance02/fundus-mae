@@ -11,7 +11,7 @@ from PIL import Image
 import torch
 from torch.utils.data import DataLoader
 
-from data import FundusImages, VesselImages, fives_pairs, pretrain_split, supervised_fives_split
+from data import FundusImages, VesselImages, fives_pairs, label_subset, pretrain_split, supervised_fives_split
 from models import (Encoder, MaskedAutoencoder, VesselSegmenter, fov_coverage, patchify,
                     reconstruction_loss, unpatchify, vessel_loss)
 
@@ -247,6 +247,8 @@ def segment(args, device):
         encoder.load_state_dict(pretrained['encoder'])
     model = VesselSegmenter(encoder).to(device)
     train, validation, excluded = supervised_fives_split(args.data, args.val_fraction, args.split_seed)
+    # 少标注实验只缩减训练集，验证集与全量实验一致。
+    train = label_subset(train, args.label_percent)
     # 先分层划分再分别截取，便于小规模试跑时沿用完整实验的划分。
     train, validation = train[:args.limit], validation[:args.limit]
     # 清单只列实际参与训练和验证的样本，配置另存排除原因以及原所属子集。
@@ -351,6 +353,7 @@ def parse_args():
     mae.add_argument('--strength', type=float, default=0.0, help='Positive masks high scores, negative retains them')
     mae.add_argument('--fov-min', type=ratio, help='Minimum patch coverage for preferential visibility')
     segmentation = tasks.add_parser('segment', parents=[training])
+    segmentation.add_argument('--label-percent', type=positive, default=100, help='Percent of training labels to use')
     segmentation.add_argument('--cache-vessels', action='store_true', help='Cache resized FIVES samples on device')
     segmentation.add_argument('--size', type=positive, default=448)
     segmentation.add_argument('--encoder-size', type=positive, default=224, help='Base position grid for scratch training')
@@ -358,6 +361,8 @@ def parse_args():
     evaluation = tasks.add_parser('test', parents=[common])
     evaluation.add_argument('--checkpoint', type=Path, required=True)
     args = parser.parse_args()
+    if args.task == 'segment' and (args.label_percent > 100 or (args.limit and args.label_percent != 100)):
+        parser.error('Use --label-percent 1..100 separately from --limit')
     if not args.data.is_dir():
         parser.error(f'Dataset directory does not exist: {args.data}')
     if args.workers < 0:

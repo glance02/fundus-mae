@@ -95,6 +95,23 @@ def supervised_fives_split(root, fraction, seed):
     return train, validation, excluded
 
 
+def label_subset(pairs, percent):
+    """从已打乱的 FIVES 训练集按诊断类别取嵌套子集，返回保持原顺序的样本对。"""
+    if not pairs or not 1 <= percent <= 100:
+        raise ValueError('Expected nonempty pairs and 1 to 100 percent')
+    if percent == 100:
+        return pairs
+    groups = defaultdict(list)
+    for index, (image, _) in enumerate(pairs):
+        groups[image.stem.rsplit('_', 1)[-1]].append(index)
+    # 沿用划分种子的类内顺序，按各类相对位置交错排序。各比例取同一序列的前缀。
+    ranked = sorted(((i + 0.5) / len(group), index)
+                    for group in groups.values() for i, index in enumerate(group))
+    count = max(1, (len(pairs) * percent + 50) // 100)
+    selected = sorted(index for _, index in ranked[:count])
+    return [pairs[i] for i in selected]
+
+
 def image_tensor(image):
     """将 RGB 彩照转换为取值在 [0, 1] 的浮点张量，维度依次为通道、高、宽。"""
     return torch.from_numpy(np.array(image, dtype=np.float32)).permute(2, 0, 1) / 255
