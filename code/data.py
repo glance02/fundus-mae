@@ -73,6 +73,28 @@ def fives_split(root, fraction, seed):
     return train, validation
 
 
+def supervised_fives_split(root, fraction, seed):
+    """先分层划分再核验已知空标注，依次返回训练对、验证对和排除记录。"""
+    train, validation = fives_split(root, fraction, seed)
+    excluded = []
+    # 仅在监督任务中过滤，保留原划分的随机顺序和独立掩码分析的样本范围。
+    for name, pairs in [('train', train), ('validation', validation)]:
+        kept = []
+        for image, mask in pairs:
+            if mask.name in {'447_G.png', '448_G.png'}:
+                # 按原始分辨率检查；若发布方补充了血管标注，保留修正后的样本。
+                with Image.open(mask) as raw:
+                    if raw.convert('L').getbbox() is None:
+                        excluded.append(dict(split=name, image=image.relative_to(root).as_posix(),
+                                             mask=mask.relative_to(root).as_posix(), reason='原始血管标注全黑'))
+                        continue
+            kept.append((image, mask))
+        if not kept:
+            raise ValueError(f'No usable FIVES pairs in {name}')
+        pairs[:] = kept
+    return train, validation, excluded
+
+
 def image_tensor(image):
     """将 RGB 彩照转换为取值在 [0, 1] 的浮点张量，维度依次为通道、高、宽。"""
     return torch.from_numpy(np.array(image, dtype=np.float32)).permute(2, 0, 1) / 255

@@ -10,7 +10,7 @@ from PIL import Image
 import torch
 from torch.utils.data import DataLoader
 
-from data import FundusImages, VesselImages, fives_pairs, fives_split, pretrain_split
+from data import FundusImages, VesselImages, fives_pairs, pretrain_split, supervised_fives_split
 from models import (Encoder, MaskedAutoencoder, VesselSegmenter, fov_coverage, patchify,
                     reconstruction_loss, unpatchify, vessel_loss)
 
@@ -201,10 +201,13 @@ def segment(args, device):
     if pretrained:
         encoder.load_state_dict(pretrained['encoder'])
     model = VesselSegmenter(encoder).to(device)
-    train, validation = fives_split(args.data, args.val_fraction, args.split_seed)
+    train, validation, excluded = supervised_fives_split(args.data, args.val_fraction, args.split_seed)
     # 先分层划分再分别截取，便于小规模试跑时沿用完整实验的划分。
     train, validation = train[:args.limit], validation[:args.limit]
+    # 清单只列实际参与训练和验证的样本，配置另存排除原因以及原所属子集。
     manifest(args.output, args.data, train=train, validation=validation)
+    write_json(args.output / 'config.json', dict(vars(args), resolved_device=str(device), excluded=excluded))
+    print(f'FIVES train={len(train)} validation={len(validation)} excluded={len(excluded)}', flush=True)
     batches = loader(VesselImages(train, args.size, augment=True), args, device, shuffle=True)
     validation_batches = loader(VesselImages(validation, args.size), args, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05)
