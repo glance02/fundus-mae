@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import random
+from time import perf_counter
 
 import numpy as np
 from PIL import Image
@@ -178,14 +179,58 @@ def evaluate_vessels(model, batches, device):
     metrics = VesselMetrics()
     panels = None
     total = 0.0
+    count = 0
     for images, targets in batches:
+        # 兼容预加载的批次列表，按实际图片数计算损失。
+        count += len(images)
         logits = model(images.to(device))
         probability = logits.sigmoid()
         total += vessel_loss(logits, targets.to(device)).item() * len(images)
         metrics.update(probability, targets)
         if panels is None:
             panels = images[0], targets[0], probability[0].cpu(), (probability[0] >= 0.5).float().cpu()
-    return dict(loss=total / len(batches.dataset), **metrics.compute()), panels
+    return dict(loss=total / count, **metrics.compute()), panels
+
+
+class FlipIndices:
+    """只让加载进程生成样本编号和翻转决策，避免跨进程传递显存张量。"""
+
+    def __init__(self, count):
+        """记录训练集大小，翻转版本在缓存后半段。"""
+        self.count = count
+
+    def __len__(self):
+        """返回每轮原始样本数。"""
+        return self.count
+
+    def __getitem__(self, index):
+        """沿用原数据集每样本一次随机抽样，返回对应方向的缓存下标。"""
+        return index + self.count if torch.rand(()).item() < 0.5 else index
+
+
+class CachedVessels:
+    """按原始顺序预加载训练图和标注，按轮重新洗牌和随机翻转。"""
+
+    def __init__(self, pairs, args, device):
+        """在目标设备缓存原图与水平镜像，共用索引保证图像与标注对齐。"""
+        source = VesselImages(pairs, args.size)
+        self.indices = loader(FlipIndices(len(source)), args, device, shuffle=True)
+        # 单独的加载器使用独立种子，不消耗训练采样器的随机数。
+        self.images = torch.empty((2 * len(source), 3, args.size, args.size), device=device)
+        self.targets = torch.empty_like(self.images[:, :1], memory_format=torch.contiguous_format)
+        start = 0
+        for images, targets in loader(source, args, device):
+            end = start + len(images)
+            for cache, values in ((self.images, images), (self.targets, targets)):
+                cache[start:end].copy_(values, non_blocking=True)
+                cache[len(source)+start:len(source)+end].copy_(cache[start:end].flip(-1))
+            start = end
+
+    def __iter__(self):
+        """按批返回图像与标注，保留末尾不足一批的样本。"""
+        for indices in self.indices:
+            ids = indices.to(self.images.device, non_blocking=True)
+            yield self.images.index_select(0, ids), self.targets.index_select(0, ids)
 
 
 def segment(args, device):
@@ -208,14 +253,21 @@ def segment(args, device):
     manifest(args.output, args.data, train=train, validation=validation)
     write_json(args.output / 'config.json', dict(vars(args), resolved_device=str(device), excluded=excluded))
     print(f'FIVES train={len(train)} validation={len(validation)} excluded={len(excluded)}', flush=True)
-    batches = loader(VesselImages(train, args.size, augment=True), args, device, shuffle=True)
-    validation_batches = loader(VesselImages(validation, args.size), args, device)
+    if args.cache_vessels:
+        batches = CachedVessels(train, args, device)
+        # 验证没有增强，固定的批次可直接复用；标注留在 CPU 供直方图统计。
+        validation_batches = list(loader(VesselImages(validation, args.size), args, device))
+    else:
+        batches = loader(VesselImages(train, args.size, augment=True), args, device, shuffle=True)
+        validation_batches = loader(VesselImages(validation, args.size), args, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05)
     # 仅根据验证集 Dice 选择模型，官方测试集留给最终评估。
     best = float('-inf')
     for epoch in range(1, args.epochs + 1):
+        started = perf_counter()
         model.train()
-        total = 0.0
+        # 在设备上按双精度累加，避免每个批次都等待 GPU 返回标量。
+        total = torch.zeros((), dtype=torch.float64, device=device)
         for images, targets in batches:
             logits = model(images.to(device))
             loss = vessel_loss(logits, targets.to(device))
@@ -223,9 +275,10 @@ def segment(args, device):
             loss.backward()
             optimizer.step()
             # 按实际批量加权，避免最后一个较小的批次在整轮平均损失中占比过大。
-            total += loss.item() * len(images)
+            total += loss.detach().double() * len(images)
         scores, panels = evaluate_vessels(model, validation_batches, device)
-        record_epoch(args.output, dict(epoch=epoch, train_loss=total / len(train), validation=scores))
+        record_epoch(args.output, dict(epoch=epoch, train_loss=total.item() / len(train), validation=scores,
+                                       epoch_seconds=round(perf_counter() - started, 3)))
         if scores['dice'] is None:
             raise ValueError('Validation Dice is undefined because both targets and predictions are empty')
         if scores['dice'] > best:
@@ -298,6 +351,7 @@ def parse_args():
     mae.add_argument('--strength', type=float, default=0.0, help='Positive masks high scores, negative retains them')
     mae.add_argument('--fov-min', type=ratio, help='Minimum patch coverage for preferential visibility')
     segmentation = tasks.add_parser('segment', parents=[training])
+    segmentation.add_argument('--cache-vessels', action='store_true', help='Cache resized FIVES samples on device')
     segmentation.add_argument('--size', type=positive, default=448)
     segmentation.add_argument('--encoder-size', type=positive, default=224, help='Base position grid for scratch training')
     segmentation.add_argument('--encoder', type=Path, help='Optional MAE checkpoint')
