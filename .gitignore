@@ -3,3 +3,15 @@ dataset/
 data/
 .DS_Store
 logs/
+
+# Python 字节码与本地工具缓存
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
