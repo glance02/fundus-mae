@@ -95,8 +95,8 @@ def supervised_fives_split(root, fraction, seed):
     return train, validation, excluded
 
 
-def label_subset(pairs, percent):
-    """从已打乱的 FIVES 训练集按诊断类别取嵌套子集，返回保持原顺序的样本对。"""
+def label_subset(pairs, percent, subset_seed=None):
+    """按诊断类别分层抽取嵌套训练子集，返回保持原顺序的样本对。"""
     if not pairs or not 1 <= percent <= 100:
         raise ValueError('Expected nonempty pairs and 1 to 100 percent')
     if percent == 100:
@@ -108,8 +108,18 @@ def label_subset(pairs, percent):
     ranked = sorted(((i + 0.5) / len(group), index)
                     for group in groups.values() for i, index in enumerate(group))
     count = max(1, (len(pairs) * percent + 50) // 100)
-    selected = sorted(index for _, index in ranked[:count])
-    return [pairs[i] for i in selected]
+    selected = [index for _, index in ranked[:count]]
+    if subset_seed is not None:
+        # 先按原始下标决出并列名次，再在每类内部替换成员，避免换种子改变各类名额。
+        # 各比例都打乱完整的类内序列，使同一种子的较小子集始终包含在较大子集中。
+        rng = random.Random(subset_seed)
+        replacements = {}
+        for group in groups.values():
+            shuffled = group.copy()
+            rng.shuffle(shuffled)
+            replacements.update(zip(group, shuffled))
+        selected = [replacements[index] for index in selected]
+    return [pairs[i] for i in sorted(selected)]
 
 
 def image_tensor(image):

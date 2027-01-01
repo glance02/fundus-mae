@@ -46,15 +46,27 @@ def fov_coverage(fov, patch_size):
     return F.avg_pool2d(fov.float(), patch_size).flatten(1)
 
 
-def rank_mask(uniform, ratio, scores=None, strength=0.0, eligible=None, visibility_bias=None):
+def interior_blocks(images, fov, patch_size):
+    """返回逐图可重排块的布尔标记，仅纳入完全位于视野内且不属于近黑背景的块。"""
+    # 填孔后大面积暗区也可能位于视野内，单独排除这类块以固定近黑背景的可见位置。
+    dark = images.amax(dim=1, keepdim=True) < 0.06
+    return (fov_coverage(fov, patch_size) == 1) & (fov_coverage(dark, patch_size) < 0.9)
+
+
+def rank_mask(uniform, ratio, scores=None, strength=0.0, eligible=None, visibility_bias=None, *, interior=None):
     """按给定随机数和分数排序，依次返回可见块索引及遮挡位置为真的掩码。"""
     count = uniform.shape[1]
     visible_count = int(count * (1 - ratio))
     if not 0 < visible_count < count:
         raise ValueError('Mask ratio must leave at least one visible and one masked patch')
+    if interior is not None:
+        if eligible is not None or visibility_bias is not None:
+            raise ValueError('Interior reordering cannot be combined with a hard or soft FOV constraint')
+        if interior.shape != uniform.shape or interior.dtype != torch.bool:
+            raise ValueError('Expected a boolean interior mask matching the sampling noise')
     # 正强度让高分块更容易被遮挡，负强度让高分块更容易被编码器看到。
     priority = -(-uniform.clamp_min(1e-7).log()).log()
-    if strength:
+    if strength and interior is None:
         priority = priority + strength * scores
     if visibility_bias is not None:
         # 取排序最小的块，因此减去覆盖率偏置即可提高可见概率，仍允许背景入选。
@@ -65,16 +77,25 @@ def rank_mask(uniform, ratio, scores=None, strength=0.0, eligible=None, visibili
         outside = (~eligible).gather(1, order)
         order = order.gather(1, outside.long().argsort(dim=1, stable=True))
     visible = order[:, :visible_count]
+    if interior is not None and strength:
+        # 先保留随机基线的可见序列，仅用内部候选的引导排序填回其原有名额。
+        # 各图名额数可不同，按序号取前 k 项，边界与背景的可见索引始终不动。
+        slots = interior.gather(1, visible)
+        guided = (priority + strength * scores).masked_fill(~interior, torch.inf).argsort(dim=1)
+        # 首个内部名额前会出现 -1，钳到 0 以便批量 gather。这些位置由 where 保留原值。
+        indices = (slots.cumsum(1) - 1).clamp_min(0)
+        visible = torch.where(slots, guided.gather(1, indices), visible)
     mask = torch.ones_like(order, dtype=torch.bool).scatter_(1, visible, False)
     return visible, mask
 
 
-def sample_mask(images, patch_size, ratio, strength=0.0, generator=None, eligible=None, visibility_bias=None):
+def sample_mask(images, patch_size, ratio, strength=0.0, generator=None, eligible=None, visibility_bias=None, *,
+                interior=None):
     """根据可选的有效块限制和结构引导强度采样，依次返回可见索引和遮挡掩码。"""
     count = (images.shape[-2] // patch_size) * (images.shape[-1] // patch_size)
     uniform = torch.rand((images.shape[0], count), device=images.device, generator=generator)
     scores = structure_scores(images, patch_size) if strength else None
-    return rank_mask(uniform, ratio, scores, strength, eligible, visibility_bias)
+    return rank_mask(uniform, ratio, scores, strength, eligible, visibility_bias, interior=interior)
 
 
 def transformer(dim, depth, heads):
@@ -127,10 +148,11 @@ class MaskedAutoencoder(nn.Module):
         self.decoder = transformer(decoder_dim, decoder_depth, 4)
         self.pixels = nn.Linear(decoder_dim, 3 * self.patch_size ** 2)
 
-    def forward(self, images, mask_ratio, strength=0.0, generator=None, eligible=None, visibility_bias=None):
+    def forward(self, images, mask_ratio, strength=0.0, generator=None, eligible=None, visibility_bias=None, *,
+                interior=None):
         """依次返回所有图像块的像素预测和标记遮挡位置的布尔掩码。"""
         visible, mask = sample_mask(images, self.patch_size, mask_ratio, strength, generator, eligible,
-                                    visibility_bias)
+                                    visibility_bias, interior=interior)
         encoded = self.project(self.encoder(images, visible))
         indices = visible.unsqueeze(-1).expand_as(encoded)
         # 先用掩码向量占满网格，再把可见块特征写回原位置，恢复解码所需的空间顺序。
@@ -162,8 +184,8 @@ def reconstruction_loss(prediction, images, mask, patch_size, *, fov=None, fov_w
 
 class VesselSegmenter(nn.Module):
     """将编码器的图像块特征转换为逐像素血管预测。"""
-    def __init__(self, encoder):
-        """为给定编码器构建恢复原图分辨率的分割头。"""
+    def __init__(self, encoder, detail_head=False):
+        """构建分割头，可选用原分辨率的局部卷积修正血管边缘。"""
         super().__init__()
         self.encoder = encoder
         dim = encoder.position.shape[1]
@@ -173,6 +195,16 @@ class VesselSegmenter(nn.Module):
             nn.Conv2d(dim, 64, 3, padding=1), nn.GELU(), nn.Conv2d(64, patch ** 2, 1),
             nn.PixelShuffle(patch), nn.Conv2d(1, 1, 3, padding=1),
         )
+        self.detail = None
+        if detail_head:
+            # 只在解码端加入局部 RGB 信息。末层初始输出为零，起点与原分割头一致。
+            self.detail = nn.Sequential(
+                nn.Conv2d(4, 16, 3, padding=1), nn.GroupNorm(4, 16), nn.GELU(),
+                nn.Conv2d(16, 16, 3, dilation=2, padding=2), nn.GroupNorm(4, 16), nn.GELU(),
+                nn.Conv2d(16, 1, 3, padding=1),
+            )
+            nn.init.zeros_(self.detail[-1].weight)
+            nn.init.zeros_(self.detail[-1].bias)
 
     def forward(self, images):
         """返回与输入图像等高等宽的单通道血管预测值，尚未应用 sigmoid。"""
@@ -180,7 +212,10 @@ class VesselSegmenter(nn.Module):
         patch = self.encoder.patch_size
         # 将一维特征序列还原为二维网格，使卷积能利用相邻块的信息。
         features = self.encoder(images).transpose(1, 2).reshape(images.shape[0], -1, height // patch, width // patch)
-        return self.head(features)
+        logits = self.head(features)
+        if self.detail is not None:
+            logits = logits + self.detail(torch.cat((images, logits), dim=1))
+        return logits
 
 
 def vessel_loss(logits, targets):
