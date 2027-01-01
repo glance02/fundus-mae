@@ -30,7 +30,7 @@ def draw_panel(path, image, fov, scores, masks, patch):
         grid = unpatchify(values.reshape(1, -1, 1).expand(-1, -1, patch ** 2), patch, size, size)[0]
         # 遮挡区域用中灰色标出，避免与原图的黑色背景混淆。
         panels.append((label, grid if label == 'Score' else image.masked_fill(grid, 0.5)))
-    canvas = Image.new('RGB', (size * 4, (size + 25) * 2), 'white')
+    canvas = Image.new('RGB', (size * 4, (size + 25) * ((len(panels) + 3) // 4)), 'white')
     draw = ImageDraw.Draw(canvas)
     for index, (label, tensor) in enumerate(panels):
         x, y = index % 4 * size, index // 4 * (size + 25)
@@ -50,17 +50,21 @@ def sample_rows(image, fov, args, generator, panel=None):
     background = fov_coverage((image.amax(0) < 0.06)[None, None], patch)[0] >= 0.9
     noise = torch.rand((args.repeats, scores.numel()), generator=generator)
     methods = [('E1', False, 0), ('E2', True, 0), ('E3', True, args.strength),
-               ('E4', True, -args.strength), ('E5', False, args.strength)]
+               ('E4', True, -args.strength), ('E5', False, args.strength), ('Soft', False, 0)]
     rows, masks = [], {}
     for name, constrained, strength in methods:
         eligible = valid.expand_as(noise) if constrained else None
-        visible, mask = rank_mask(noise, args.mask_ratio, scores, strength, eligible)
+        bias = args.fov_bias * coverage if name == 'Soft' else None
+        visible, mask = rank_mask(noise, args.mask_ratio, scores, strength, eligible, bias)
+        # 按覆盖率累加遮挡区域的有效像素，避免将边界块整体计入或排除。
+        masked_fov = (mask * coverage).sum(1)
         masks[name] = mask[0]
         selected = valid[visible]
         rows.append(dict(method=name, fov_fraction=fov.float().mean().item(),
                          eligible_blocks=valid.sum().item(), visible_blocks=visible.shape[1],
                          visible_background_fraction=background[visible].float().mean().item(),
                          visible_eligible=selected.float().sum(1).mean().item(),
+                         masked_fov_fraction=(masked_fov / mask.sum(1)).mean().item(),
                          visible_score=scores[visible].mean().item(),
                          insufficient=int(valid.sum() < visible.shape[1])))
     if panel is not None:
@@ -80,12 +84,15 @@ def main():
     parser.add_argument('--size', type=positive, default=224)
     parser.add_argument('--patch-size', type=positive, default=16)
     parser.add_argument('--fov-min', type=ratio, default=0.5)
+    parser.add_argument('--fov-bias', type=float, default=0.5)
     parser.add_argument('--strength', type=float, default=2.0)
     parser.add_argument('--mask-ratio', type=ratio, default=0.75)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--split-seed', type=int, default=42)
     parser.add_argument('--val-fraction', type=ratio, default=0.1)
     args = parser.parse_args()
+    if not 0 <= args.fov_bias <= 10:
+        parser.error('fov-bias must be in [0, 10]')
     if args.size % args.patch_size or not 0 < args.strength <= 10:
         parser.error('size must be divisible by patch-size and strength must be in (0, 10]')
     torch.set_num_threads(1)

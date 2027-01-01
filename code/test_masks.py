@@ -5,7 +5,7 @@ import unittest
 import torch
 
 from data import field_of_view
-from models import fov_coverage, rank_mask, sample_mask
+from models import fov_coverage, rank_mask, reconstruction_loss, reconstruction_target, sample_mask
 
 
 class MaskTests(unittest.TestCase):
@@ -47,6 +47,46 @@ class MaskTests(unittest.TestCase):
         expected = (-(-random.clamp_min(1e-7).log()).log()).argsort(1)[:, :49]
         visible, _ = sample_mask(images, 16, 0.75, generator=torch.Generator().manual_seed(7))
         self.assertTrue(torch.equal(expected, visible))
+
+    def test_soft_bias(self):
+        """验证偏置方向、背景仍可入选、可见预算和零偏置兼容性。"""
+        noise = torch.tensor([[0.01, 0.40, 0.45, 0.50]])
+        coverage = torch.tensor([[0., 0., 0.5, 1.]])
+        base, _ = rank_mask(noise, 0.5)
+        zero, _ = rank_mask(noise, 0.5, visibility_bias=0 * coverage)
+        self.assertTrue(torch.equal(base, zero))
+        visible, mask = rank_mask(noise, 0.5, visibility_bias=0.5 * coverage)
+        self.assertEqual(visible.tolist(), [[0, 3]])
+        self.assertEqual(mask.sum().item(), 2)
+
+    def test_pixel_weights(self):
+        """验证跨边界像素、零视野、可见块梯度和权重归一化。"""
+        image = torch.zeros(1, 3, 2, 4)
+        mask = torch.tensor([[True, False]])
+        fov = torch.zeros_like(image[:, :1], dtype=torch.bool)
+        prediction = torch.ones(1, 2, 12)
+        prediction[:, 0, ::4] = 2
+        prediction[:, 1] = 99
+        prediction.requires_grad_()
+        self.assertAlmostEqual(reconstruction_loss(prediction, image, mask, 2, fov=fov, fov_weight=3).item(), 1.75)
+        # 首块只有左上角在视野内，三个通道对应同一位置。
+        fov[:, :, 0, 0] = True
+        loss = reconstruction_loss(prediction, image, mask, 2, fov=fov, fov_weight=3)
+        self.assertAlmostEqual(loss.item(), 2.5)
+        loss.backward()
+        self.assertFalse(prediction.grad[:, 1].any())
+
+    def test_normalized_target(self):
+        """检查常量块和非恒定块的标准化相互独立。"""
+        image = torch.zeros(1, 3, 2, 4)
+        image[:, :, :, 3] = 1
+        target = reconstruction_target(image, 2, True)
+        self.assertTrue(torch.isfinite(target).all())
+        self.assertFalse(target[:, 0].any())
+        self.assertAlmostEqual(target[:, 1].mean().item(), 0.)
+        self.assertAlmostEqual(target[:, 1].square().mean().item(), 1., places=5)
+        mask = torch.tensor([[True, True]])
+        self.assertEqual(reconstruction_loss(target, image, mask, 2, normalize=True).item(), 0.)
 
 
 if __name__ == '__main__':

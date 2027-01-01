@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader
 
 from data import FundusImages, VesselImages, fives_pairs, label_subset, pretrain_split, supervised_fives_split
 from models import (Encoder, MaskedAutoencoder, VesselSegmenter, fov_coverage, patchify,
-                    reconstruction_loss, unpatchify, vessel_loss)
+                    reconstruction_loss, reconstruction_target, unpatchify, vessel_loss)
 
 
 def write_json(path, value):
@@ -28,12 +28,12 @@ def record_epoch(output, row):
         log.write(json.dumps(row, allow_nan=False) + '\n')
 
 
-def checkpoint(output, state):
-    """将当前最佳模型的状态保存到实验目录。"""
+def checkpoint(output, state, name='best'):
+    """将最佳模型或指定轮次的状态保存到实验目录。"""
     # 先完整写入临时文件再替换，避免保存中断时损坏已有的最佳模型。
-    temporary = output / 'best.tmp'
+    temporary = output / f'{name}.tmp'
     torch.save(state, temporary)
-    temporary.replace(output / 'best.pt')
+    temporary.replace(output / f'{name}.pt')
 
 
 def manifest(output, root, **splits):
@@ -76,7 +76,7 @@ def pretrain(args, device):
     config = encoder_config(args, args.size)
     train, validation = pretrain_split(args.data, args.val_fraction, args.split_seed, args.limit)
     manifest(args.output, args.data, train=train, validation=validation)
-    use_fov = args.fov_min is not None
+    use_fov = args.fov_min is not None or args.fov_bias > 0 or args.fov_weight != 1
     batches = loader(FundusImages(train, args.size, with_fov=use_fov), args, device, shuffle=True)
     validation_batches = loader(FundusImages(validation, args.size, with_fov=True), args, device)
     model = MaskedAutoencoder(Encoder(**config), args.size).to(device)
@@ -88,29 +88,43 @@ def pretrain(args, device):
         for batch in batches:
             images, fov = batch if use_fov else (batch, None)
             images = images.to(device)
-            # 仅改变编码器可见块的采样方式，所有组沿用相同的遮挡块重建损失。
-            eligible = fov_coverage(fov.to(device), args.patch_size) >= args.fov_min if use_fov else None
-            prediction, mask = model(images, args.mask_ratio, args.strength, eligible=eligible)
-            loss = reconstruction_loss(prediction, images, mask, args.patch_size)
+            if use_fov:
+                fov = fov.to(device)
+            # 采样偏置和损失权重独立开关，便于单因素消融。
+            eligible = bias = None
+            if args.fov_min is not None or args.fov_bias:
+                coverage = fov_coverage(fov, args.patch_size)
+                if args.fov_min is not None:
+                    eligible = coverage >= args.fov_min
+                else:
+                    bias = args.fov_bias * coverage
+            prediction, mask = model(images, args.mask_ratio, args.strength, eligible=eligible, visibility_bias=bias)
+            loss = reconstruction_loss(prediction, images, mask, args.patch_size, fov=fov,
+                                       fov_weight=args.fov_weight, normalize=args.norm_pix_loss)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
             # 按实际批量加权，避免最后一个较小的批次在整轮平均损失中占比过大。
             total += loss.item() * len(images)
         validation_loss, fov_loss, panels = validate_mae(model, validation_batches, args, device)
+        space = 'normalized' if args.norm_pix_loss else 'rgb'
         record_epoch(args.output, dict(epoch=epoch, train_loss=total / len(train),
-                                       val_loss=validation_loss, val_fov_mse=fov_loss))
+                                       val_loss=validation_loss, val_fov_mse=fov_loss, target_space=space))
+        # 固定轮次快照用于同一条训练轨迹上的迁移对照，与验证集最优权重分开。
+        state = dict(kind='mae', epoch=epoch, encoder_config=config, target_space=space,
+                     encoder=model.encoder.state_dict(), model=model.state_dict())
+        if epoch in args.save_epochs:
+            checkpoint(args.output, state, f'epoch-{epoch}')
         if validation_loss < best:
             best = validation_loss
-            # 单独保留编码器权重和结构参数，方便下游分割任务加载。
-            checkpoint(args.output, dict(kind='mae', epoch=epoch, encoder_config=config,
-                                         encoder=model.encoder.state_dict(), model=model.state_dict()))
-            save_panel(args.output / 'reconstruction.png', *panels)
+            checkpoint(args.output, state)
+            filename = 'reconstruction-normalized.png' if args.norm_pix_loss else 'reconstruction.png'
+            save_panel(args.output / filename, *panels)
 
 
 @torch.inference_mode()
 def validate_mae(model, batches, args, device):
-    """依次返回全图遮挡误差、视野内遮挡误差和首张样本的原图、遮挡图、重建图组合。"""
+    """依次返回目标空间的全图及视野内遮挡误差和首张样本的目标、遮挡、重建对照。"""
     model.eval()
     generator = torch.Generator(device=device).manual_seed(args.split_seed)
     total = 0.0
@@ -120,20 +134,26 @@ def validate_mae(model, batches, args, device):
         images = images.to(device)
         # 验证时统一关闭视野约束和结构引导，每轮从相同的随机种子开始采样。
         prediction, mask = model(images, args.mask_ratio, generator=generator)
-        total += reconstruction_loss(prediction, images, mask, args.patch_size).item() * len(images)
+        # 验证始终不加权。标准化预测只与标准化目标比较，避免借用遮挡块真值还原亮度。
+        target = reconstruction_target(images, args.patch_size, args.norm_pix_loss)
+        errors = (prediction - target).square()
+        total += errors.mean(dim=-1)[mask].mean().item() * len(images)
         # 按实际像素汇总，跨越视野边界的块只统计内部像素，不改变选取最佳权重的规则。
         region = patchify(fov.to(device), args.patch_size) & mask.unsqueeze(-1)
-        errors = (prediction - patchify(images, args.patch_size)).square()
         pixel_error = errors.reshape(*mask.shape, 3, -1).mean(dim=2)
         fov_error += (region * pixel_error).sum().item()
         fov_pixels += region.sum().item()
         if panels is None:
-            original = patchify(images[:1], args.patch_size)
+            original, predicted = target[:1], prediction[:1]
+            if args.norm_pix_loss:
+                # 仅供显示，将目标与预测的 [-3, 3] 映射到相同灰度范围。
+                original, predicted = original / 6 + 0.5, predicted / 6 + 0.5
             masked = mask[:1].unsqueeze(-1)
             masked_image = unpatchify(original.masked_fill(masked, 0), args.patch_size, args.size, args.size)
             # 可见区域保留原始像素，只在遮挡位置填入模型预测。
-            merged = unpatchify(torch.where(masked, prediction[:1], original), args.patch_size, args.size, args.size)
-            panels = images[0].cpu(), masked_image[0].cpu(), merged[0].cpu()
+            merged = unpatchify(torch.where(masked, predicted, original), args.patch_size, args.size, args.size)
+            reference = unpatchify(original, args.patch_size, args.size, args.size)
+            panels = reference[0].cpu(), masked_image[0].cpu(), merged[0].cpu()
     return total / len(batches.dataset), fov_error / fov_pixels if fov_pixels else None, panels
 
 
@@ -262,7 +282,10 @@ def segment(args, device):
     else:
         batches = loader(VesselImages(train, args.size, augment=True), args, device, shuffle=True)
         validation_batches = loader(VesselImages(validation, args.size), args, device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05)
+    # 未指定编码器学习率时保持原优化器分组，便于复现历史结果。
+    params = model.parameters() if args.encoder_lr is None else [
+        dict(params=model.encoder.parameters(), lr=args.encoder_lr), dict(params=model.head.parameters())]
+    optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.05)
     # 仅根据验证集 Dice 选择模型，官方测试集留给最终评估。
     best = float('-inf')
     for epoch in range(1, args.epochs + 1):
@@ -351,16 +374,29 @@ def parse_args():
     mae.add_argument('--size', type=positive, default=224)
     mae.add_argument('--mask-ratio', type=ratio, default=0.75)
     mae.add_argument('--strength', type=float, default=0.0, help='Positive masks high scores, negative retains them')
-    mae.add_argument('--fov-min', type=ratio, help='Minimum patch coverage for preferential visibility')
+    sampling = mae.add_mutually_exclusive_group()
+    sampling.add_argument('--fov-min', type=ratio, help='Minimum patch coverage for preferential visibility')
+    sampling.add_argument('--fov-bias', type=float, default=0., help='Visibility bias per unit FOV coverage')
+    mae.add_argument('--fov-weight', type=float, default=1., help='Relative loss weight of FOV pixels')
+    mae.add_argument('--norm-pix-loss', action='store_true', help='Standardize each RGB patch target')
+    mae.add_argument('--save-epochs', type=positive, nargs='+', default=[], help='Save exact epoch snapshots')
     segmentation = tasks.add_parser('segment', parents=[training])
     segmentation.add_argument('--label-percent', type=positive, default=100, help='Percent of training labels to use')
     segmentation.add_argument('--cache-vessels', action='store_true', help='Cache resized FIVES samples on device')
     segmentation.add_argument('--size', type=positive, default=448)
     segmentation.add_argument('--encoder-size', type=positive, default=224, help='Base position grid for scratch training')
     segmentation.add_argument('--encoder', type=Path, help='Optional MAE checkpoint')
+    segmentation.add_argument('--encoder-lr', type=float, help='Override encoder learning rate only')
     evaluation = tasks.add_parser('test', parents=[common])
     evaluation.add_argument('--checkpoint', type=Path, required=True)
     args = parser.parse_args()
+    if args.task == 'pretrain':
+        if not 0 <= args.fov_bias <= 10 or not 1 <= args.fov_weight < float('inf'):
+            parser.error('Require --fov-bias in [0,10] and finite --fov-weight >= 1')
+        if any(epoch > args.epochs for epoch in args.save_epochs):
+            parser.error('--save-epochs must not exceed --epochs')
+    if args.task == 'segment' and args.encoder_lr is not None and not 0 < args.encoder_lr < float('inf'):
+        parser.error('--encoder-lr must be finite and positive')
     if args.task == 'segment' and (args.label_percent > 100 or (args.limit and args.label_percent != 100)):
         parser.error('Use --label-percent 1..100 separately from --limit')
     if not args.data.is_dir():

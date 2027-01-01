@@ -46,7 +46,7 @@ def fov_coverage(fov, patch_size):
     return F.avg_pool2d(fov.float(), patch_size).flatten(1)
 
 
-def rank_mask(uniform, ratio, scores=None, strength=0.0, eligible=None):
+def rank_mask(uniform, ratio, scores=None, strength=0.0, eligible=None, visibility_bias=None):
     """按给定随机数和分数排序，依次返回可见块索引及遮挡位置为真的掩码。"""
     count = uniform.shape[1]
     visible_count = int(count * (1 - ratio))
@@ -56,6 +56,9 @@ def rank_mask(uniform, ratio, scores=None, strength=0.0, eligible=None):
     priority = -(-uniform.clamp_min(1e-7).log()).log()
     if strength:
         priority = priority + strength * scores
+    if visibility_bias is not None:
+        # 取排序最小的块，因此减去覆盖率偏置即可提高可见概率，仍允许背景入选。
+        priority = priority - visibility_bias
     order = priority.argsort(dim=1)
     if eligible is not None:
         # 稳定排序将有效块整体前移，保留各组内部随机顺序。有效块不足时自动从其余块补齐。
@@ -66,12 +69,12 @@ def rank_mask(uniform, ratio, scores=None, strength=0.0, eligible=None):
     return visible, mask
 
 
-def sample_mask(images, patch_size, ratio, strength=0.0, generator=None, eligible=None):
+def sample_mask(images, patch_size, ratio, strength=0.0, generator=None, eligible=None, visibility_bias=None):
     """根据可选的有效块限制和结构引导强度采样，依次返回可见索引和遮挡掩码。"""
     count = (images.shape[-2] // patch_size) * (images.shape[-1] // patch_size)
     uniform = torch.rand((images.shape[0], count), device=images.device, generator=generator)
     scores = structure_scores(images, patch_size) if strength else None
-    return rank_mask(uniform, ratio, scores, strength, eligible)
+    return rank_mask(uniform, ratio, scores, strength, eligible, visibility_bias)
 
 
 def transformer(dim, depth, heads):
@@ -124,9 +127,10 @@ class MaskedAutoencoder(nn.Module):
         self.decoder = transformer(decoder_dim, decoder_depth, 4)
         self.pixels = nn.Linear(decoder_dim, 3 * self.patch_size ** 2)
 
-    def forward(self, images, mask_ratio, strength=0.0, generator=None, eligible=None):
+    def forward(self, images, mask_ratio, strength=0.0, generator=None, eligible=None, visibility_bias=None):
         """依次返回所有图像块的像素预测和标记遮挡位置的布尔掩码。"""
-        visible, mask = sample_mask(images, self.patch_size, mask_ratio, strength, generator, eligible)
+        visible, mask = sample_mask(images, self.patch_size, mask_ratio, strength, generator, eligible,
+                                    visibility_bias)
         encoded = self.project(self.encoder(images, visible))
         indices = visible.unsqueeze(-1).expand_as(encoded)
         # 先用掩码向量占满网格，再把可见块特征写回原位置，恢复解码所需的空间顺序。
@@ -135,10 +139,25 @@ class MaskedAutoencoder(nn.Module):
         return self.pixels(self.decoder(tokens + self.position)), mask
 
 
-def reconstruction_loss(prediction, images, mask, patch_size):
-    """仅在被遮挡的图像块上计算并返回平均像素均方误差。"""
+def reconstruction_target(images, patch_size, normalize=False):
+    """返回原始或逐块标准化的重建目标，形状为批量、块数、块内元素数。"""
     target = patchify(images, patch_size)
-    return (prediction - target).square().mean(dim=-1)[mask].mean()
+    if not normalize:
+        return target
+    # 每块的三个通道共同计算统计量，常量背景块标准化后为零。
+    variance, mean = torch.var_mean(target, dim=-1, keepdim=True, unbiased=False)
+    return (target - mean) / (variance + 1e-6).sqrt()
+
+
+def reconstruction_loss(prediction, images, mask, patch_size, *, fov=None, fov_weight=1.0, normalize=False):
+    """返回遮挡区域的均方误差，可按像素提高视野内目标的权重。"""
+    errors = (prediction - reconstruction_target(images, patch_size, normalize)).square()
+    if fov_weight == 1:
+        return errors.mean(dim=-1)[mask].mean()
+    # patchify 按通道排列。对边界块逐像素加权，按实际权重和归一化，全背景也有有效分母。
+    weights = (1 + (fov_weight - 1) * patchify(fov, patch_size).float()) * mask.unsqueeze(-1)
+    pixel_errors = errors.reshape(*mask.shape, 3, -1).mean(dim=2)
+    return (pixel_errors * weights).sum() / weights.sum()
 
 
 class VesselSegmenter(nn.Module):
