@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 import random
 from time import perf_counter
@@ -12,7 +13,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from data import FundusImages, VesselImages, fives_pairs, label_subset, pretrain_split, supervised_fives_split
-from models import (Encoder, MaskedAutoencoder, VesselSegmenter, fov_coverage, interior_blocks, patchify,
+from models import (Encoder, MaskedAutoencoder, VesselSegmenter, fov_coverage, green_edges, interior_blocks, patchify,
                     reconstruction_loss, reconstruction_target, unpatchify, vessel_loss)
 
 
@@ -79,14 +80,14 @@ def pretrain(args, device):
     use_fov = args.fov_min is not None or args.fov_bias > 0 or args.fov_weight != 1 or args.interior_only
     batches = loader(FundusImages(train, args.size, with_fov=use_fov), args, device, shuffle=True)
     validation_batches = loader(FundusImages(validation, args.size, with_fov=True), args, device)
-    model = MaskedAutoencoder(Encoder(**config), args.size).to(device)
+    model = MaskedAutoencoder(Encoder(**config), args.size, edges=bool(args.edge_weight)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05)
     best = float('inf')
     for epoch in range(1, args.epochs + 1):
         # 与分割日志保持相同计时边界，包含验证和视野计算，不含权重写盘。
         started = perf_counter()
         model.train()
-        total = 0.0
+        total = edge_total = 0.0
         for batch in batches:
             images, fov = batch if use_fov else (batch, None)
             images = images.to(device)
@@ -103,10 +104,17 @@ def pretrain(args, device):
                     eligible = coverage >= args.fov_min
                 else:
                     bias = args.fov_bias * coverage
-            prediction, mask = model(images, args.mask_ratio, args.strength, eligible=eligible,
-                                     visibility_bias=bias, interior=interior)
+            prediction, mask, *edges = model(images, args.mask_ratio, args.strength, eligible=eligible,
+                                             visibility_bias=bias, interior=interior,
+                                             return_edges=bool(args.edge_weight))
             loss = reconstruction_loss(prediction, images, mask, args.patch_size, fov=fov,
                                        fov_weight=args.fov_weight, normalize=args.norm_pix_loss)
+            if edges:
+                # 两个方向的差分绝对值之和最大为 2。目标只用于监督遮挡块，不输入编码器。
+                target = patchify(green_edges(images) / 2, args.patch_size)
+                edge_loss = (edges[0] - target).square().mean(-1)[mask].mean()
+                loss = loss + args.edge_weight * edge_loss
+                edge_total += edge_loss.detach() * len(images)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
@@ -115,6 +123,7 @@ def pretrain(args, device):
         validation_loss, fov_loss, fov_share, panels = validate_mae(model, validation_batches, args, device)
         space = 'normalized' if args.norm_pix_loss else 'rgb'
         record_epoch(args.output, dict(epoch=epoch, train_loss=total / len(train),
+                                       train_edge_mse=float(edge_total) / len(train) if args.edge_weight else None,
                                        val_loss=validation_loss, val_fov_mse=fov_loss,
                                        val_fov_error_share=fov_share, target_space=space,
                                        epoch_seconds=round(perf_counter() - started, 3)))
@@ -264,6 +273,39 @@ class CachedVessels:
             yield self.images.index_select(0, ids), self.targets.index_select(0, ids)
 
 
+def augment_vessels(images, targets, generator):
+    """共用翻转和转角，依次返回增强后的图像与二值标注。"""
+    u = torch.rand(len(images), 5, 1, 1, device=images.device, generator=generator)
+    flip = u[:, :1] < 0.5
+    images = torch.where(flip, images.flip(-2), images)
+    targets = torch.where(flip, targets.flip(-2), targets)
+    angle = (u[:, 1, 0, 0] - 0.5) * math.pi / 9
+    c, s = angle.cos(), angle.sin()
+    z = torch.zeros_like(c)
+    theta = torch.stack([c, -s, z, s, c, z], 1).reshape(-1, 2, 3)
+    grid = torch.nn.functional.affine_grid(theta, images.shape, align_corners=False)
+    images = torch.nn.functional.grid_sample(images, grid, align_corners=False)
+    # 标签采用最近邻，强度变换仅施加在图像上，乘法亮度调整保留黑色背景。
+    targets = torch.nn.functional.grid_sample(targets, grid, mode='nearest', align_corners=False)
+    images = images.pow(0.85 + 0.3 * u[:, 2:3])
+    mean = images.mean((-2, -1), keepdim=True)
+    images = (images - mean) * (0.9 + 0.2 * u[:, 3:4]) + mean
+    noise = torch.randn(images.shape, device=images.device, generator=generator)
+    return (images * (0.9 + 0.2 * u[:, 4:5]) + 0.005 * noise).clamp(0, 1), targets
+
+
+def layer_groups(model, lr):
+    """构造并返回从编码器末层向输入端逐层衰减的优化器参数组。"""
+    enc = model.encoder
+    depth = len(enc.blocks) - 1
+    # 末尾 LayerNorm 和最后一个 Transformer 层均使用编码器基准学习率。
+    groups = [dict(params=model.head.parameters()),
+              dict(params=[enc.position, *enc.patch_embed.parameters()], lr=lr * 0.8 ** depth)]
+    for i, block in enumerate(enc.blocks):
+        groups.append(dict(params=block.parameters(), lr=lr * 0.8 ** max(0, depth - i - 1)))
+    return groups
+
+
 def segment(args, device):
     """训练血管分割模型，保存验证集 Dice 最高的模型及预测示例。"""
     pretrained = torch.load(args.encoder, map_location='cpu', weights_only=True) if args.encoder else None
@@ -297,17 +339,35 @@ def segment(args, device):
     params = model.parameters() if args.encoder_lr is None else [
         dict(params=model.encoder.parameters(), lr=args.encoder_lr),
         dict(params=[p for name, p in model.named_parameters() if not name.startswith('encoder.')])]
+    if args.recipe == 'layer-decay':
+        params = layer_groups(model, args.encoder_lr or args.lr)
     optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.05)
+    generator = torch.Generator(device=device).manual_seed(args.seed)
+    base_lrs = [group['lr'] for group in optimizer.param_groups]
     # 仅根据验证集 Dice 选择模型，官方测试集留给最终评估。
     best = float('-inf')
     for epoch in range(1, args.epochs + 1):
         started = perf_counter()
         model.train()
+        if args.recipe in ('frozen', 'thaw'):
+            frozen = args.recipe == 'frozen' or epoch <= 10
+            encoder.requires_grad_(not frozen)
+            encoder.train(not frozen)
+        if args.recipe == 'cosine':
+            # 前 5% 轮线性升温，再余弦下降至初始学习率的 1%。
+            warm = max(1, round(args.epochs * 0.05))
+            scale = epoch / warm if epoch <= warm else (
+                0.505 + 0.495 * math.cos(math.pi * (epoch - warm) / (args.epochs - warm)))
+            for group, lr in zip(optimizer.param_groups, base_lrs):
+                group['lr'] = lr * scale
         # 在设备上按双精度累加，避免每个批次都等待 GPU 返回标量。
         total = torch.zeros((), dtype=torch.float64, device=device)
         for images, targets in batches:
-            logits = model(images.to(device))
-            loss = vessel_loss(logits, targets.to(device))
+            images, targets = images.to(device), targets.to(device)
+            if args.recipe == 'augment':
+                images, targets = augment_vessels(images, targets, generator)
+            logits = model(images)
+            loss = vessel_loss(logits, targets)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
@@ -399,11 +459,14 @@ def parse_args():
                           help='Reorder only fully interior non-background patches using --strength')
     mae.add_argument('--fov-weight', type=float, default=1., help='Relative loss weight of FOV pixels')
     mae.add_argument('--norm-pix-loss', action='store_true', help='Standardize each RGB patch target')
+    mae.add_argument('--edge-weight', type=float, default=0.)
     segmentation = tasks.add_parser('segment', parents=[training])
     segmentation.add_argument('--label-percent', type=positive, default=100, help='Percent of training labels to use')
     segmentation.add_argument('--subset-seed', type=int, help='Resample labels within each training class only')
     segmentation.add_argument('--cache-vessels', action='store_true', help='Cache resized FIVES samples on device')
     segmentation.add_argument('--detail-head', action='store_true', help='Refine logits with full-resolution RGB')
+    segmentation.add_argument('--recipe', default='base',
+                              choices=['base', 'cosine', 'thaw', 'layer-decay', 'augment', 'frozen'])
     segmentation.add_argument('--size', type=positive, default=448)
     segmentation.add_argument('--encoder-size', type=positive, default=224, help='Base position grid for scratch training')
     segmentation.add_argument('--encoder', type=Path, help='Optional MAE checkpoint')
@@ -411,7 +474,11 @@ def parse_args():
     evaluation = tasks.add_parser('test', parents=[common])
     evaluation.add_argument('--checkpoint', type=Path, required=True)
     args = parser.parse_args()
+    if args.task == 'segment' and args.recipe == 'layer-decay' and args.detail_head:
+        parser.error('Layer decay is defined for the original head only')
     if args.task == 'pretrain':
+        if not math.isfinite(args.edge_weight) or args.edge_weight < 0:
+            parser.error('Invalid edge weight')
         if args.interior_only and args.strength == 0:
             parser.error('--interior-only requires nonzero --strength, omit both for random masking')
         if not 0 <= args.fov_bias <= 10 or not 1 <= args.fov_weight < float('inf'):

@@ -26,8 +26,8 @@ def gather_tokens(tokens, indices):
     return tokens.gather(1, indices.unsqueeze(-1).expand(-1, -1, tokens.shape[-1]))
 
 
-def structure_scores(images, patch_size):
-    """根据绿色通道的局部变化计算结构分数，返回每张图归一化后的各块得分。"""
+def green_edges(images):
+    """返回排除近黑边界后的绿色通道梯度幅值图。"""
     # 用绿色通道的水平和垂直差分估计局部对比度，突出血管等结构的边缘。
     green = images[:, 1:2]
     dx = F.pad((green[..., 2:] - green[..., :-2]).abs(), (1, 1, 0, 0))
@@ -35,7 +35,12 @@ def structure_scores(images, patch_size):
     # 排除 5×5 邻域内含近黑像素的位置，避免把眼底与黑色填充区的交界误判为重要结构。
     dark = (images.amax(dim=1, keepdim=True) < 0.06).float()
     interior = 1 - F.max_pool2d(dark, 5, stride=1, padding=2)
-    scores = F.avg_pool2d((dx + dy) * interior, patch_size).flatten(1)
+    return (dx + dy) * interior
+
+
+def structure_scores(images, patch_size):
+    """根据绿色通道的局部变化计算结构分数，返回每张图归一化后的各块得分。"""
+    scores = F.avg_pool2d(green_edges(images), patch_size).flatten(1)
     # 逐图缩放到 [0, 1]，所有块同分时用分母下限避免除零。
     scores = scores - scores.amin(dim=1, keepdim=True)
     return scores / scores.amax(dim=1, keepdim=True).clamp_min(1e-6)
@@ -135,7 +140,7 @@ class Encoder(nn.Module):
 
 class MaskedAutoencoder(nn.Module):
     """用可见块的特征重建眼底彩照的掩码自编码器。"""
-    def __init__(self, encoder, image_size, decoder_dim=128, decoder_depth=2):
+    def __init__(self, encoder, image_size, decoder_dim=128, decoder_depth=2, edges=False):
         """连接编码器与解码器，初始化掩码向量、解码位置编码和像素预测层。"""
         super().__init__()
         self.encoder = encoder
@@ -147,10 +152,17 @@ class MaskedAutoencoder(nn.Module):
         nn.init.trunc_normal_(self.position, std=0.02)
         self.decoder = transformer(decoder_dim, decoder_depth, 4)
         self.pixels = nn.Linear(decoder_dim, 3 * self.patch_size ** 2)
+        self.edges = None
+        if edges:
+            # 不改变随机掩码序列；初始预测为零，避免随机输出主导低幅值梯度目标。
+            with torch.random.fork_rng(devices=[]):
+                self.edges = nn.Linear(decoder_dim, self.patch_size ** 2)
+            nn.init.zeros_(self.edges.weight)
+            nn.init.zeros_(self.edges.bias)
 
     def forward(self, images, mask_ratio, strength=0.0, generator=None, eligible=None, visibility_bias=None, *,
-                interior=None):
-        """依次返回所有图像块的像素预测和标记遮挡位置的布尔掩码。"""
+                interior=None, return_edges=False):
+        """依次返回像素预测、遮挡掩码，训练辅助任务时另返回梯度预测。"""
         visible, mask = sample_mask(images, self.patch_size, mask_ratio, strength, generator, eligible,
                                     visibility_bias, interior=interior)
         encoded = self.project(self.encoder(images, visible))
@@ -158,7 +170,10 @@ class MaskedAutoencoder(nn.Module):
         # 先用掩码向量占满网格，再把可见块特征写回原位置，恢复解码所需的空间顺序。
         tokens = self.mask_token.expand(images.shape[0], mask.shape[1], -1)
         tokens = tokens.scatter(1, indices, encoded)
-        return self.pixels(self.decoder(tokens + self.position)), mask
+        decoded = self.decoder(tokens + self.position)
+        if return_edges:
+            return self.pixels(decoded), mask, self.edges(decoded)
+        return self.pixels(decoded), mask
 
 
 def reconstruction_target(images, patch_size, normalize=False):
